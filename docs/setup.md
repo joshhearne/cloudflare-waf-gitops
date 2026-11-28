@@ -156,6 +156,11 @@ Check Workers & Pages → the Worker → **Logs** after the next hour: each run 
 
 How it decides what to block: [docs/observability.md](observability.md).
 
+**Spamhaus DROP** (optional, recommended): set the repository variable
+**`SPAMHAUS_ENABLED`** = `true`, then run Actions → sync-spamhaus once. It adds Spamhaus's
+list of hijacked and criminal netblocks (about 1,800 ranges) to the block list through a
+PR that merges itself, and keeps it in sync daily. No account or key needed.
+
 ## 9. Protect `main`
 
 Settings → Rules → Rulesets → New branch ruleset; target: default branch:

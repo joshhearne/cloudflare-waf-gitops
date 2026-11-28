@@ -16,8 +16,8 @@ about once a day; at most ABUSEIPDB_CHECK_MAX *new* lookups per run (free
 1,000 lookups a day) and the PR table shows each one's reputation. Without the
 key, lookups are skipped and only the first two rules apply.
 
-IPs already covered by blocked-ips.yaml, blocked-ips-auto.yaml or
-allowed-ips.yaml are skipped. Each finding is sorted into a tier (see "Tiers"
+IPs already covered by blocked-ips.yaml, blocked-ips-auto.yaml,
+blocked-ips-spamhaus.yaml or allowed-ips.yaml are skipped. Each finding is sorted into a tier (see "Tiers"
 below): confident ones are appended to blocked-ips-auto.yaml, with a PR body in
 --auto-summary (the workflow merges that PR itself once its plan passes); the
 rest are appended to blocked-ips.yaml, with a PR body in --summary, for you to
@@ -325,7 +325,8 @@ def main() -> int:
     if not zones:
         sys.exit("No zones with real zone IDs in terraform/terraform.tfvars.")
 
-    blocked = nets(ROOT / "blocked-ips.yaml") + (nets(AUTO_FILE) if AUTO_FILE.exists() else [])
+    blocked = nets(ROOT / "blocked-ips.yaml") + [
+        n for f in (AUTO_FILE, ROOT / "blocked-ips-spamhaus.yaml") if f.exists() for n in nets(f)]
     allowed = nets(ROOT / "allowed-ips.yaml")
     until = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     since = until - dt.timedelta(hours=args.hours)

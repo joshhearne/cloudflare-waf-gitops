@@ -4,8 +4,8 @@
 Fails (exit 1) on anything that would make the apply fail or block the wrong
 thing: bad syntax, bad addresses, ranges Cloudflare lists won't take, duplicates,
 missing comments, overly broad ranges, and any blocked entry that covers a
-trusted IP. Duplicates count across both block files, since they feed one list.
-The auto file (written by the detector) may only hold single `ip` entries.
+trusted IP. Duplicates count across all block files, since they feed one list.
+The auto and Spamhaus files (written by scripts) may only hold `ip` entries.
 
 Usage: python3 scripts/validate_ips.py   (from the repo root; needs PyYAML)
 """
@@ -21,6 +21,9 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 BLOCKED = ROOT / "blocked-ips.yaml"
 BLOCKED_AUTO = ROOT / "blocked-ips-auto.yaml"
+BLOCKED_SPAMHAUS = ROOT / "blocked-ips-spamhaus.yaml"
+# Spamhaus vouches for DROP ranges, so its file may hold wider IPv4 ranges.
+SPAMHAUS_V4_MIN_PREFIX = 8
 ALLOWED = ROOT / "allowed-ips.yaml"
 
 # Narrowest prefix Cloudflare IP lists accept is /32 (v4) and /64 (v6).
@@ -45,7 +48,7 @@ def load(path: Path, errors: list[str]) -> list[dict]:
     return data
 
 
-def parse_ip(value, where: str, errors: list[str]):
+def parse_ip(value, where: str, errors: list[str], v4_min: int = V4_MIN_PREFIX):
     text = str(value).strip()
     try:
         net = ipaddress.ip_network(text, strict=True)
@@ -59,8 +62,8 @@ def parse_ip(value, where: str, errors: list[str]):
     if net.version == 4 and text.endswith("/32"):
         errors.append(f"{where}: write {text} as {net.network_address} (Cloudflare stores single "
                       "IPs without /32, and Terraform would show a change on every plan).")
-    if net.version == 4 and net.prefixlen < V4_MIN_PREFIX:
-        errors.append(f"{where}: {text} is broader than /{V4_MIN_PREFIX}. Block the ASN instead.")
+    if net.version == 4 and net.prefixlen < v4_min:
+        errors.append(f"{where}: {text} is broader than /{v4_min}. Block the ASN instead.")
     if net.version == 6 and not (V6_MIN_PREFIX <= net.prefixlen <= V6_MAX_PREFIX):
         errors.append(f"{where}: IPv6 ranges must be /{V6_MIN_PREFIX} to /{V6_MAX_PREFIX}.")
     if net.is_private or net.is_loopback or net.is_link_local or net.is_multicast or net.is_reserved:
@@ -84,8 +87,8 @@ def main() -> int:
 
     seen: dict[str, str] = {}
     blocked_nets = []
-    for path in (BLOCKED, BLOCKED_AUTO):
-        if path == BLOCKED_AUTO and not path.exists():
+    for path in (BLOCKED, BLOCKED_AUTO, BLOCKED_SPAMHAUS):
+        if path != BLOCKED and not path.exists():
             continue
         for i, e in enumerate(load(path, errors), 1):
             where = f"{path.name} entry {i}"
@@ -96,7 +99,7 @@ def main() -> int:
             if keys - {"ip", "asn", "comment"} or len(keys & {"ip", "asn"}) != 1:
                 errors.append(f"{where}: use exactly one of `ip` or `asn`, plus `comment`.")
                 continue
-            if path == BLOCKED_AUTO and "asn" in e:
+            if path != BLOCKED and "asn" in e:
                 errors.append(f"{where}: ASN entries belong in blocked-ips.yaml.")
                 continue
             comment = str(e.get("comment") or "").strip()
@@ -113,7 +116,8 @@ def main() -> int:
                     continue
                 key = f"AS{e['asn']}"
             else:
-                net = parse_ip(e["ip"], where, errors)
+                net = parse_ip(e["ip"], where, errors,
+                               SPAMHAUS_V4_MIN_PREFIX if path == BLOCKED_SPAMHAUS else V4_MIN_PREFIX)
                 if net is None:
                     continue
                 key = str(net)

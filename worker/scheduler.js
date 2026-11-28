@@ -16,6 +16,7 @@ const JOBS = {
   "41 * * * *": { workflow: "detect-scanners.yml", inputs: {} },
   "23 0 * * *": { workflow: "usage-report.yml", inputs: {} },
   "17 7 * * *": { workflow: "tofu.yml", inputs: { drift_check: "true" } },
+  "53 5 * * *": { workflow: "sync-spamhaus.yml", inputs: {} },
 };
 
 export default {

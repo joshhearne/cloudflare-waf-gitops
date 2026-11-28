@@ -1,0 +1,66 @@
+name: sync-spamhaus
+
+# Daily at 05:53 UTC, started by the Cloudflare Worker "cloudflare-waf-gitops-scheduler"
+# (worker/scheduler.js, terraform/scheduler.tf). Run it by hand any time:
+# Actions -> sync-spamhaus -> Run workflow.
+#
+# Downloads Spamhaus DROP (hijacked and criminal netblocks, free for any use)
+# and rewrites blocked-ips-spamhaus.yaml. When DROP changed, it opens (or
+# updates) a PR on auto/spamhaus-drop and starts its tofu plan with
+# auto_merge=true: the plan run merges and applies it if the plan changes
+# nothing but the block list and the PR edits nothing but that file.
+#
+# Off until you set the repository variable SPAMHAUS_ENABLED = true.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write       # push the auto/spamhaus-drop branch
+  pull-requests: write  # open the PR
+  actions: write        # start the tofu plan on the PR branch
+
+concurrency:
+  group: sync-spamhaus
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: vars.SPAMHAUS_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install --quiet pyyaml
+
+      - name: Download DROP and update the file
+        id: sync
+        run: |
+          python3 scripts/sync_spamhaus.py --summary "$RUNNER_TEMP/summary.md"
+          if [ -f "$RUNNER_TEMP/summary.md" ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Check the edited file
+        if: steps.sync.outputs.changed == 'true'
+        run: python3 scripts/validate_ips.py
+
+      - name: Open or update the PR
+        id: cpr
+        if: steps.sync.outputs.changed == 'true' && github.ref == 'refs/heads/main'
+        uses: peter-evans/create-pull-request@v8
+        with:
+          token: ${{ github.token }}
+          branch: auto/spamhaus-drop
+          delete-branch: true
+          commit-message: "Sync Spamhaus DROP"
+          title: "Sync Spamhaus DROP (merges itself)"
+          body-path: ${{ runner.temp }}/summary.md
+          add-paths: blocked-ips-spamhaus.yaml
+
+      - name: Start the tofu plan (and auto-merge) on the PR
+        if: steps.cpr.outputs.pull-request-operation == 'created' || steps.cpr.outputs.pull-request-operation == 'updated'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.cpr.outputs.pull-request-number }}
+        run: gh workflow run tofu.yml --repo "$GITHUB_REPOSITORY" --ref auto/spamhaus-drop -f pr_number="$PR_NUMBER" -f auto_merge=true

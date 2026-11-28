@@ -1,11 +1,12 @@
 locals {
   # An empty file must contain `[]`; a file with only comments fails to parse,
   # which is deliberate: a broken file stops the plan instead of emptying the list.
-  # blocked-ips-auto.yaml holds what the detector blocked on its own; both
-  # files feed the same list.
+  # blocked-ips-auto.yaml holds what the detector blocked on its own, and
+  # blocked-ips-spamhaus.yaml the Spamhaus DROP ranges; all feed the same list.
   blocked_entries = concat(
     coalesce(yamldecode(file("${path.module}/../blocked-ips.yaml")), []),
     coalesce(yamldecode(file("${path.module}/../blocked-ips-auto.yaml")), []),
+    coalesce(yamldecode(file("${path.module}/../blocked-ips-spamhaus.yaml")), []),
   )
   allowed_entries = coalesce(yamldecode(file("${path.module}/../allowed-ips.yaml")), [])
 
