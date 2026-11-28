@@ -1,0 +1,25 @@
+# Terraform state and working files: never commit (state can hold secrets)
+*.tfstate
+*.tfstate.*
+.terraform/
+*.tfplan
+tfplan
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+
+# Local secrets
+.env
+*.secret
+
+# Python
+__pycache__/
+.venv/
+
+# Detector AbuseIPDB lookup cache (kept in GitHub Actions cache, not Git)
+.abuseipdb-cache/
