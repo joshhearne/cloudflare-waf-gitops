@@ -16,6 +16,7 @@ locals {
     "41 * * * *", # detect-scanners, hourly
     "23 0 * * *", # usage-report, daily just after the 00:00 UTC quota reset
     "17 7 * * *", # tofu drift check, nightly
+    "53 5 * * *", # sync-spamhaus, daily (only does anything with SPAMHAUS_ENABLED)
   ]
 }
 

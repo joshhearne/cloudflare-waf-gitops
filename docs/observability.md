@@ -142,6 +142,40 @@ date the scanner was detected. Without the secret,
 the step is skipped. To preview reports locally:
 `python3 scripts/report_abuse.py <old blocked-ips.yaml> blocked-ips.yaml --dry-run`.
 
+## Spamhaus DROP: `sync-spamhaus` workflow
+
+[DROP ("Don't Route Or Peer")](https://www.spamhaus.org/drop/) is Spamhaus's list of
+netblocks that are hijacked or run by criminal operations (spam, botnet hosting, stolen
+address space). No legitimate traffic comes from them, so false positives are close to
+zero. Spamhaus publishes it free for any use, with no account or key.
+
+`.github/workflows/sync-spamhaus.yml` runs **daily at 05:53 UTC**, started by the
+scheduler Worker, and calls `scripts/sync_spamhaus.py`:
+
+- It downloads the IPv4 and IPv6 lists and rewrites **`blocked-ips-spamhaus.yaml`**:
+  new ranges are added, ranges Spamhaus has delisted are removed. A range keeps the date
+  it was first added, so a day with no DROP changes opens no PR.
+- When something changed, it opens (or updates) a PR on `auto/spamhaus-drop` that **merges
+  and applies itself**, like the detector's auto-block PR. The checks: opened by the bot,
+  on that branch, only `blocked-ips-spamhaus.yaml` changed, and the plan changes nothing
+  but the block list. Unlike the detector's PR, it may remove addresses.
+- **Safety checks**, which fail the run instead of writing the file: fewer than 100 ranges
+  or a missing metadata line (a broken download), more than 25% of the current ranges
+  removed in one run, or a Cloudflare list over 9,500 items (the free plan allows 10,000).
+- **Skipped:** any range that covers an address in `allowed-ips.yaml` (listed in the PR),
+  and ranges already blocked by exactly the same entry in the other block files.
+- The validator lets this file hold IPv4 ranges as wide as /8, since Spamhaus vouches for
+  them; the hand-edited file stays capped at /16.
+- DROP ranges are never reported to AbuseIPDB: they're Spamhaus's findings, not yours.
+
+Turn it on with the repository variable **`SPAMHAUS_ENABLED`** = `true`. Run it any time
+with Actions → sync-spamhaus → Run workflow. To exempt a range, add the address you need
+to `allowed-ips.yaml`; the next sync drops the range covering it.
+
+Spamhaus's per-IP lookups (the ZEN DNS blocklists, such as XBL for infected machines) are
+not used: their free use is limited to non-commercial, low-volume queries, and commercial
+use needs a Data Query Service key.
+
 ## Daily usage report: `usage-report` workflow
 
 The free plan's 100,000 requests a day are shared by **every Worker and every Pages
@@ -200,11 +234,13 @@ uses Cloudflare Cron Triggers instead, and each trigger asks GitHub to run one w
 | `41 * * * *` | `detect-scanners`, hourly at :41 |
 | `23 0 * * *` | `usage-report`, daily just after the quota reset |
 | `17 7 * * *` | `tofu` plan with `drift_check=true` (the nightly drift check) |
+| `53 5 * * *` | `sync-spamhaus` (does nothing until `SPAMHAUS_ENABLED` = `true`) |
 
 - Code: `worker/scheduler.js`. Worker, cron triggers and settings: `terraform/scheduler.tf`,
   deployed by the normal plan and apply. Keep the cron list in both files in sync.
 - The Worker has no public URL: its workers.dev address and preview URLs are off.
-- It costs about 26 Worker runs a day against the 100k free quota.
+- It costs about 27 Worker runs a day against the 100k free quota. The free plan allows
+  5 cron triggers per account; this uses 4.
 - Each run is logged in Workers & Pages → cloudflare-waf-gitops-scheduler → **Logs**. A failed
   dispatch (bad token, GitHub down) shows up there as an error.
 

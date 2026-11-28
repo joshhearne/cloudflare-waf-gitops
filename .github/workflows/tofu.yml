@@ -64,6 +64,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       list_only: ${{ steps.scope.outputs.list_only }}
+      adds_only: ${{ steps.scope.outputs.adds_only }}
     defaults:
       run:
         working-directory: terraform
@@ -115,8 +116,8 @@ jobs:
           # 0 = no changes, 2 = changes, 1 = error
           [ "$code" -ne 1 ]
 
-      # For auto-merge: true only if the one change is the block list, and
-      # every address already on it stays on it (the PR only adds).
+      # For auto-merge: list_only = the one change is the block list;
+      # adds_only = also, every address already on it stays on it.
       - name: Check what the plan changes
         id: scope
         if: inputs.auto_merge == 'true' && steps.plan.outputs.exitcode == '2'
@@ -126,15 +127,18 @@ jobs:
           import json, os
           rc = [r for r in json.load(open("plan.json")).get("resource_changes", [])
                 if r["change"]["actions"] != ["no-op"]]
-          ok = (len(rc) == 1 and rc[0]["address"] == "cloudflare_list.blocked"
-                and rc[0]["change"]["actions"] == ["update"])
-          if ok:
+          only = (len(rc) == 1 and rc[0]["address"] == "cloudflare_list.blocked"
+                  and rc[0]["change"]["actions"] == ["update"])
+          adds = False
+          if only:
               ips = lambda side: {i.get("ip") for i in (rc[0]["change"].get(side) or {}).get("items") or []}
-              ok = ips("before") <= ips("after")
-          print("Plan changes only the block list, adding addresses:" if ok else
-                "Plan changes more than adding to the block list:", [r["address"] for r in rc])
+              before, after = ips("before"), ips("after")
+              adds = before <= after
+              print(f"Plan changes only the block list: +{len(after - before)} / -{len(before - after)} addresses")
+          else:
+              print("Plan changes more than the block list:", [r["address"] for r in rc])
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write(f"list_only={'true' if ok else 'false'}\n")
+              f.write(f"list_only={'true' if only else 'false'}\nadds_only={'true' if adds else 'false'}\n")
           PY
 
       - name: Post plan on the PR
@@ -171,9 +175,12 @@ jobs:
           echo "::error::Cloudflare differs from Git. Someone changed it in the dashboard, or a merge failed to apply. Read the plan above."
           exit 1
 
-  # Merges the detector's auto-block PR, after checking that it is exactly
-  # what the detector makes: opened by the bot, on its branch, the plan ran
-  # on its current head, and it only adds lines to blocked-ips-auto.yaml.
+  # Merges a bot PR whose plan changes nothing but the block list, after
+  # checking that it is exactly what the bot makes: opened by the bot, on one
+  # of its branches, the plan ran on its current head, and it edits only that
+  # branch's file:
+  #   auto/block-confirmed -> blocked-ips-auto.yaml, adding lines only (detector)
+  #   auto/spamhaus-drop   -> blocked-ips-spamhaus.yaml, adds and removals (DROP sync)
   auto_merge:
     needs: plan
     if: >-
@@ -187,6 +194,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       PR: ${{ inputs.pr_number }}
+      ADDS_ONLY: ${{ needs.plan.outputs.adds_only }}
     steps:
       - name: Check the PR
         run: |
@@ -200,12 +208,19 @@ jobs:
             --jq '[.[].patch // "" | split("\n")[] | select(startswith("-") and . != "-[]")] | length')
           echo "author=$author head=$head base=$base state=$state sha=$sha files=$files"
           fail() { echo "::error::Not auto-merging PR #$PR: $1"; exit 1; }
-          [ "$author" = "github-actions[bot]" ] || fail "opened by $author, not the detector"
-          [ "$head" = "auto/block-confirmed" ]  || fail "branch $head is not auto/block-confirmed"
+          [ "$author" = "github-actions[bot]" ] || fail "opened by $author, not the bot"
+          case "$head" in
+            auto/block-confirmed) file=blocked-ips-auto.yaml; may_remove=false ;;
+            auto/spamhaus-drop)   file=blocked-ips-spamhaus.yaml; may_remove=true ;;
+            *) fail "branch $head is not one of the bot's auto-merge branches" ;;
+          esac
           [ "$base" = "main" ] && [ "$state" = "open" ] || fail "not an open PR to main"
           [ "$sha" = "$GITHUB_SHA" ]            || fail "the PR changed after this plan ran"
-          [ "$files" = "blocked-ips-auto.yaml modified" ] || fail "it changes files other than blocked-ips-auto.yaml ($files)"
-          [ "$removed" = "0" ] || fail "it removes $removed line(s) from blocked-ips-auto.yaml"
+          [ "$files" = "$file modified" ] || fail "it changes files other than $file ($files)"
+          if [ "$may_remove" = false ]; then
+            [ "$removed" = "0" ]        || fail "it removes $removed line(s) from $file"
+            [ "$ADDS_ONLY" = "true" ]   || fail "its plan removes addresses from the block list"
+          fi
 
       - name: Merge and start the apply
         run: |

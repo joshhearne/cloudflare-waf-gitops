@@ -25,6 +25,7 @@ tokens.
 | **Scanner detector** | Reads 24 h of Cloudflare analytics hourly, flags IPs probing for secrets, backups or admin pages, and sorts them into tiers by volume and reputation. | Scheduler, analytics token |
 | **Auto-block** | Confident findings go into `blocked-ips-auto.yaml` through a PR that merges itself after strict checks; doubtful ones wait for your review. At most 25 per 6 h. | AbuseIPDB key |
 | **AbuseIPDB** | Reputation lookups for the detector (cached, inside the free quota), and reports of the scanners you block so other networks see them too. | AbuseIPDB key (free) |
+| **Spamhaus DROP** | Daily sync of Spamhaus's list of hijacked and criminal netblocks (about 1,800 ranges, free for any use) into the block list, through a PR that merges itself. | Scheduler, `SPAMHAUS_ENABLED` |
 | **Usage report** | Daily Workers/Pages request counts against the 100k free quota; opens an issue near the limit. | Scheduler, analytics token |
 | **Redirects** | Optional www → apex, and `*.pages.dev` → your custom domain, so traffic can't skip your zone rules. | Optional |
 | **Rate limiting** | Optional per-zone rule. | Optional |
@@ -64,6 +65,7 @@ them, and CI rejects any blocked entry that covers one of them.
 |---|---|
 | `blocked-ips.yaml` | Items in the account IP list `blocked_ip_addresses` |
 | `blocked-ips-auto.yaml` | More items in the same list: what the detector blocked on its own |
+| `blocked-ips-spamhaus.yaml` | More items in the same list: Spamhaus DROP ranges, synced daily (don't edit by hand) |
 | `allowed-ips.yaml` | Trusted IPs (written into a skip rule) |
 | `terraform/terraform.tfvars` | Which zones are managed, and per-zone options (copy from `terraform.tfvars.example`) |
 | `terraform/firewall.tf` | Each zone's **entire** custom firewall ruleset: trusted skip, block list, probe rule, `extra_rules` |
@@ -109,6 +111,7 @@ except the first:
 | `HOME_COUNTRIES` | empty | Countries your visitors are in, e.g. `US` or `US,CA`. Home/mobile connections there are never auto-blocked. Empty = no home connection is ever auto-blocked. |
 | `AUTO_MAX`, `AUTO_WINDOW_HOURS` | `25`, `6` | Auto-block limit per rolling window |
 | `ABUSE_FLAG_SCORE` | `90` | AbuseIPDB score that counts as high certainty |
+| `SPAMHAUS_ENABLED` | off | `true` turns on the daily Spamhaus DROP sync |
 | `USAGE_WARN_PCT` | `70` | Usage report warning threshold |
 
 ## License
