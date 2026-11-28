@@ -1,0 +1,302 @@
+name: tofu
+
+# PR to main      -> check the IP files, tofu plan, plan posted as a PR comment
+# dispatch        -> same plan on any branch; posted on the PR given as pr_number
+# merge to main   -> tofu apply (only for commits from a merged PR; see the apply job)
+# auto-block PR   -> detect-scanners dispatches with auto_merge=true: if the plan
+#                    only adds to the block list, the auto_merge job merges the
+#                    PR and dispatches apply=true on main (a merge made with the
+#                    built-in token doesn't start a push run)
+# Nothing runs until the repository variable CLOUDFLARE_ACCOUNT_ID is set
+# (docs/setup.md), so a fresh copy of the template doesn't fail on every push.
+#
+# nightly         -> plan only, started by the Cloudflare scheduler Worker with
+#                    drift_check=true; fails (and GitHub emails you) if someone
+#                    changed Cloudflare in the dashboard, since Git is the source of truth
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  # Also started by detect-scanners on its PR branch: a PR opened with the
+  # built-in token doesn't trigger pull_request runs, but a dispatch does.
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "PR to post the plan on (optional)"
+        required: false
+        default: ""
+      drift_check:
+        description: "Fail if Cloudflare differs from Git (the nightly check sets this)"
+        required: false
+        default: ""
+      auto_merge:
+        description: "Merge the detector's auto-block PR if the plan only adds to the block list"
+        required: false
+        default: ""
+      apply:
+        description: "Apply main (the auto_merge job sets this; still only for commits from a merged PR)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  pull-requests: write
+
+# One OpenTofu run against the state at a time; never cancel a running apply.
+concurrency:
+  group: terraform-state
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+  # State in R2 (S3 API), encrypted with the passphrase
+  AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+  AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+  AWS_ENDPOINT_URL_S3: https://${{ vars.CLOUDFLARE_ACCOUNT_ID }}.r2.cloudflarestorage.com
+  TF_VAR_state_passphrase: ${{ secrets.TOFU_STATE_PASSPHRASE }}
+
+jobs:
+  plan:
+    if: vars.CLOUDFLARE_ACCOUNT_ID != '' && github.event_name != 'push' && inputs.apply != 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      list_only: ${{ steps.scope.outputs.list_only }}
+    defaults:
+      run:
+        working-directory: terraform
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check repository settings
+        working-directory: .
+        run: |
+          missing=""
+          [ -n "$CLOUDFLARE_API_TOKEN" ]      || missing="$missing secret:CLOUDFLARE_API_TOKEN"
+          [ -n "$AWS_ACCESS_KEY_ID" ]         || missing="$missing secret:R2_ACCESS_KEY_ID"
+          [ -n "$AWS_SECRET_ACCESS_KEY" ]     || missing="$missing secret:R2_SECRET_ACCESS_KEY"
+          [ -n "$TF_VAR_state_passphrase" ]   || missing="$missing secret:TOFU_STATE_PASSPHRASE"
+          [ -n "${{ vars.CLOUDFLARE_ACCOUNT_ID }}" ] || missing="$missing variable:CLOUDFLARE_ACCOUNT_ID"
+          [ -f terraform/terraform.tfvars ]   || missing="$missing file:terraform/terraform.tfvars (copy terraform.tfvars.example)"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing repository settings:$missing (see docs/setup.md, step 3)"
+            exit 1
+          fi
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Check blocked-ips.yaml and allowed-ips.yaml
+        working-directory: .
+        run: |
+          pip install --quiet pyyaml
+          python3 scripts/validate_ips.py
+
+      - uses: opentofu/setup-opentofu@v2
+        with:
+          tofu_version: "1.13.10"
+          tofu_wrapper: false
+
+      - run: tofu fmt -check -recursive
+      - run: tofu init
+      - run: tofu validate -no-color
+
+      - name: tofu plan
+        id: plan
+        run: |
+          set +e
+          tofu plan -no-color -detailed-exitcode -out=tfplan > plan.txt 2>&1
+          code=$?
+          set -e
+          cat plan.txt
+          echo "exitcode=$code" >> "$GITHUB_OUTPUT"
+          # 0 = no changes, 2 = changes, 1 = error
+          [ "$code" -ne 1 ]
+
+      # For auto-merge: true only if the one change is the block list, and
+      # every address already on it stays on it (the PR only adds).
+      - name: Check what the plan changes
+        id: scope
+        if: inputs.auto_merge == 'true' && steps.plan.outputs.exitcode == '2'
+        run: |
+          tofu show -json tfplan > plan.json
+          python3 - <<'PY'
+          import json, os
+          rc = [r for r in json.load(open("plan.json")).get("resource_changes", [])
+                if r["change"]["actions"] != ["no-op"]]
+          ok = (len(rc) == 1 and rc[0]["address"] == "cloudflare_list.blocked"
+                and rc[0]["change"]["actions"] == ["update"])
+          if ok:
+              ips = lambda side: {i.get("ip") for i in (rc[0]["change"].get(side) or {}).get("items") or []}
+              ok = ips("before") <= ips("after")
+          print("Plan changes only the block list, adding addresses:" if ok else
+                "Plan changes more than adding to the block list:", [r["address"] for r in rc])
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"list_only={'true' if ok else 'false'}\n")
+          PY
+
+      - name: Post plan on the PR
+        if: >-
+          always() && steps.plan.outcome != 'skipped' &&
+          (github.event_name == 'pull_request' ||
+           (github.event_name == 'workflow_dispatch' && inputs.pr_number != ''))
+        uses: actions/github-script@v8
+        env:
+          EXITCODE: ${{ steps.plan.outputs.exitcode }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+        with:
+          script: |
+            const fs = require('fs');
+            let plan = fs.existsSync('terraform/plan.txt') ? fs.readFileSync('terraform/plan.txt', 'utf8') : 'plan.txt missing';
+            const failed = !['0', '2'].includes(process.env.EXITCODE);
+            const summary = failed
+              ? ((plan.match(/^Error: .*$/m) || ['Error: see the workflow log'])[0])
+              : ((plan.match(/^(Plan:.*|No changes\..*)$/m) || ['(see log)'])[0]);
+            if (plan.length > 60000) plan = '...(truncated)\n' + plan.slice(-60000);
+            const status = { '0': 'No changes', '2': 'Changes', '1': 'Plan FAILED' }[process.env.EXITCODE] || 'Plan FAILED';
+            const marker = '<!-- tofu-plan -->';
+            const body = `${marker}\n### OpenTofu plan: ${status}\n**${summary}**\n\n${failed ? 'Fix the error before merging.' : 'Merging applies this plan.'}\n\n<details><summary>Full plan</summary>\n\n\`\`\`\n${plan}\n\`\`\`\n</details>`;
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number || Number(process.env.PR_NUMBER);
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+            const old = comments.find(c => c.body.startsWith(marker));
+            if (old) await github.rest.issues.updateComment({ owner, repo, comment_id: old.id, body });
+            else await github.rest.issues.createComment({ owner, repo, issue_number, body });
+
+      - name: Fail on drift (nightly)
+        if: github.event_name == 'workflow_dispatch' && inputs.drift_check == 'true' && steps.plan.outputs.exitcode == '2'
+        run: |
+          echo "::error::Cloudflare differs from Git. Someone changed it in the dashboard, or a merge failed to apply. Read the plan above."
+          exit 1
+
+  # Merges the detector's auto-block PR, after checking that it is exactly
+  # what the detector makes: opened by the bot, on its branch, the plan ran
+  # on its current head, and it only adds lines to blocked-ips-auto.yaml.
+  auto_merge:
+    needs: plan
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.auto_merge == 'true' &&
+      inputs.pr_number != '' && needs.plan.outputs.list_only == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write       # merge
+      pull-requests: write  # merge
+      actions: write        # dispatch the apply
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ inputs.pr_number }}
+    steps:
+      - name: Check the PR
+        run: |
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+          author=$(jq -r .user.login <<<"$pr"); head=$(jq -r .head.ref <<<"$pr")
+          sha=$(jq -r .head.sha <<<"$pr"); state=$(jq -r .state <<<"$pr"); base=$(jq -r .base.ref <<<"$pr")
+          files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" \
+            --jq '[.[] | "\(.filename) \(.status)"] | join(",")')
+          # Removed lines: none, except the `[]` placeholder of an empty file.
+          removed=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" \
+            --jq '[.[].patch // "" | split("\n")[] | select(startswith("-") and . != "-[]")] | length')
+          echo "author=$author head=$head base=$base state=$state sha=$sha files=$files"
+          fail() { echo "::error::Not auto-merging PR #$PR: $1"; exit 1; }
+          [ "$author" = "github-actions[bot]" ] || fail "opened by $author, not the detector"
+          [ "$head" = "auto/block-confirmed" ]  || fail "branch $head is not auto/block-confirmed"
+          [ "$base" = "main" ] && [ "$state" = "open" ] || fail "not an open PR to main"
+          [ "$sha" = "$GITHUB_SHA" ]            || fail "the PR changed after this plan ran"
+          [ "$files" = "blocked-ips-auto.yaml modified" ] || fail "it changes files other than blocked-ips-auto.yaml ($files)"
+          [ "$removed" = "0" ] || fail "it removes $removed line(s) from blocked-ips-auto.yaml"
+
+      - name: Merge and start the apply
+        run: |
+          gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --squash --match-head-commit "$GITHUB_SHA"
+          gh workflow run tofu.yml --repo "$GITHUB_REPOSITORY" --ref main -f apply=true
+
+  apply:
+    if: >-
+      vars.CLOUDFLARE_ACCOUNT_ID != '' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.apply == 'true'))
+    runs-on: ubuntu-latest
+    environment: production
+    defaults:
+      run:
+        working-directory: terraform
+    steps:
+      # Branch protection isn't enforced on a private repo without a paid
+      # plan, so a direct push to main is possible. Only apply commits that
+      # arrived through a merged PR (merge or squash), so every change has had
+      # a reviewed plan. Put [direct-apply] in the commit message to override
+      # deliberately, e.g. in an emergency.
+      - name: Only apply merged pull requests
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          if printf '%s' "$COMMIT_MSG" | grep -qF '[direct-apply]'; then
+            echo "::warning::[direct-apply] in the commit message: applying a direct push without a PR."
+            exit 0
+          fi
+          for attempt in 1 2 3; do
+            pr=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+              --jq '[.[] | select(.merged_at != null and .base.ref == "main")][0].number // empty')
+            if [ -n "$pr" ]; then
+              echo "Commit $GITHUB_SHA came from merged PR #$pr."
+              exit 0
+            fi
+            sleep 10  # GitHub can take a moment to link a fresh merge commit to its PR
+          done
+          echo "::error::Direct push to main ($GITHUB_SHA): not applied. Open a PR so the plan is reviewed, then merge it. To apply anyway, push a commit with [direct-apply] in the message."
+          exit 1
+
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2   # the report step compares the block files with the previous commit
+
+      - name: Check repository settings
+        working-directory: .
+        run: |
+          missing=""
+          [ -n "$CLOUDFLARE_API_TOKEN" ]      || missing="$missing secret:CLOUDFLARE_API_TOKEN"
+          [ -n "$AWS_ACCESS_KEY_ID" ]         || missing="$missing secret:R2_ACCESS_KEY_ID"
+          [ -n "$AWS_SECRET_ACCESS_KEY" ]     || missing="$missing secret:R2_SECRET_ACCESS_KEY"
+          [ -n "$TF_VAR_state_passphrase" ]   || missing="$missing secret:TOFU_STATE_PASSPHRASE"
+          [ -n "${{ vars.CLOUDFLARE_ACCOUNT_ID }}" ] || missing="$missing variable:CLOUDFLARE_ACCOUNT_ID"
+          [ -f terraform/terraform.tfvars ]   || missing="$missing file:terraform/terraform.tfvars (copy terraform.tfvars.example)"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing repository settings:$missing (see docs/setup.md, step 3)"
+            exit 1
+          fi
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Check blocked-ips.yaml and allowed-ips.yaml
+        working-directory: .
+        run: |
+          pip install --quiet pyyaml
+          python3 scripts/validate_ips.py
+
+      - uses: opentofu/setup-opentofu@v2
+        with:
+          tofu_version: "1.13.10"
+          tofu_wrapper: false
+
+      - run: tofu init
+      - run: tofu apply -auto-approve -no-color
+
+      # Report the scanners this merge just blocked to AbuseIPDB, so other
+      # networks see them too. Only the detector's single-IP findings; no
+      # domain names in the reports. Skipped if ABUSEIPDB_API_KEY isn't set;
+      # never fails the job.
+      - name: Report newly blocked scanners to AbuseIPDB
+        working-directory: .
+        env:
+          ABUSEIPDB_API_KEY: ${{ secrets.ABUSEIPDB_API_KEY }}
+        run: |
+          for f in blocked-ips.yaml blocked-ips-auto.yaml; do
+            git show "HEAD^1:$f" > "$RUNNER_TEMP/before-$f" 2>/dev/null || echo "[]" > "$RUNNER_TEMP/before-$f"
+          done
+          python3 scripts/report_abuse.py \
+            --before "$RUNNER_TEMP/before-blocked-ips.yaml" "$RUNNER_TEMP/before-blocked-ips-auto.yaml" \
+            --after blocked-ips.yaml blocked-ips-auto.yaml

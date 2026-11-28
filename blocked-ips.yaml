@@ -1,0 +1,13 @@
+# Blocked IPs, ranges and networks. Every managed zone blocks them at the edge.
+#
+#   - ip: 198.51.100.7            # one address
+#     comment: 2026-01-15 backup-file scanner
+#   - ip: 198.51.100.0/24         # a range (IPv4 /16 to /32, IPv6 /16 to /64)
+#     comment: 2026-01-15 scanner rotating through one hosting range
+#   - asn: 64500                  # a whole network: hosting/VPS providers only
+#     comment: 2026-01-15 scanner rotating through AS64500
+#
+# Start each comment with the date. An empty list must be written as `[]`.
+# The detector's review PRs append here; what it blocks on its own goes to
+# blocked-ips-auto.yaml.
+[]

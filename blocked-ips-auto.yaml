@@ -1,0 +1,7 @@
+# Addresses the detector blocked on its own (scripts/detect_scanners.py, tiers
+# 1-3). Its PRs only add lines here and merge themselves once the plan passes.
+# This file feeds the same Cloudflare list as blocked-ips.yaml.
+#
+# To unblock one: delete its entry in a PR, and add the address to
+# allowed-ips.yaml if it should never be flagged again.
+[]
