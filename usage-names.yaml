@@ -1,0 +1,12 @@
+# Friendly names for the usage report (scripts/usage_report.py).
+#
+# Cloudflare reports Pages Functions under internal names like
+# "pages-worker--12345678-production". Map the number to the project name here
+# and the report shows "my-project (production)" instead.
+#
+# To find which number is which: Workers & Pages -> open a Pages project ->
+# Metrics (Functions requests). Its count for yesterday matches one row of the
+# report.
+#
+# 12345678: my-project
+{}

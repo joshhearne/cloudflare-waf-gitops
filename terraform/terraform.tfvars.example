@@ -1,0 +1,58 @@
+# Copy this file to terraform.tfvars and fill it in (docs/setup.md, step 5).
+# terraform.tfvars is committed: it holds only account and zone IDs, which are
+# not secrets. The API token is the CLOUDFLARE_API_TOKEN secret.
+# scripts/discover.py prints your account's zone IDs.
+
+account_id = "0123456789abcdef0123456789abcdef"
+
+# The repo whose workflows the scheduler Worker starts (scheduler.tf).
+github_repository = "your-github-user/your-repo"
+
+# Every zone here gets the shared block-list rule and the probe rule (secrets,
+# WordPress/PHP paths, database dumps; see variables.tf), and OpenTofu owns its
+# whole custom firewall ruleset: a rule that exists only in the dashboard is
+# DELETED on apply. Copy existing rules into extra_rules first.
+#
+# Rate limiting is not managed unless you set `rate_limit`. The free plan allows
+# one rate limiting rule per zone, so setting it REPLACES any rule made in the
+# dashboard.
+zones = {
+  "example.com" = {
+    zone_id = "0123456789abcdef0123456789abcdef"
+
+    # Optional settings (defaults shown in variables.tf):
+    #
+    # probe_rule = false                        # turn the probe rule off
+    #
+    # Also block archive downloads, if no subdomain serves real ones:
+    # probe_extensions = [".zip", ".rar", ".7z", ".tar", ".tar.gz", ".tgz", ".sql", ".sql.gz", ".bak"]
+    #
+    # Third-party apps behind the proxy whose URLs you don't control (a payment
+    # or shop page that really serves .php): the broad .php/cgi/wp patterns
+    # don't apply to these hosts.
+    # probe_broad_exempt_hosts = ["pay.example.com"]
+    #
+    # www_redirect = true                       # see docs/setup.md before turning on
+    # rate_limit   = { requests_per_period = 50 }
+    #
+    # extra_rules = [
+    #   {
+    #     ref         = "challenge_admin"
+    #     description = "Challenge the admin area"
+    #     expression  = "(http.request.uri.path contains \"/admin\")"
+    #     action      = "managed_challenge"
+    #   },
+    # ]
+  }
+
+  # "example.org" = {
+  #   zone_id = "fedcba9876543210fedcba9876543210"
+  # }
+}
+
+# Optional: Pages projects' own *.pages.dev addresses -> their custom domains,
+# so that traffic goes through the zone rules above and never costs a
+# Functions call. Branch previews (<branch>.<project>.pages.dev) are not affected.
+# pages_dev_redirects = {
+#   "my-project.pages.dev" = "https://example.com"
+# }

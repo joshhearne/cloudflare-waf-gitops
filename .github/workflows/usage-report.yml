@@ -1,0 +1,69 @@
+name: usage-report
+
+# Daily at 00:23 UTC, just after the free quota resets, started by the
+# Cloudflare Worker "cloudflare-waf-gitops-scheduler" (worker/scheduler.js,
+# terraform/scheduler.tf). Run it by hand any time: Actions -> usage-report ->
+# Run workflow.
+#
+# Requests per Worker and per Pages project for yesterday and today so far (UTC
+# days), as a job summary. When a day reaches USAGE_WARN_PCT (default 70%) of
+# the 100k free quota it opens or comments on one GitHub issue, once per day
+# that crosses the threshold.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: usage-report
+  cancel-in-progress: true
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install --quiet pyyaml
+
+      - name: Usage report
+        id: report
+        env:
+          CLOUDFLARE_ANALYTICS_TOKEN: ${{ secrets.CLOUDFLARE_ANALYTICS_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          USAGE_WARN_PCT: ${{ vars.USAGE_WARN_PCT || '70' }}
+        run: |
+          set +e
+          python3 scripts/usage_report.py --markdown "$RUNNER_TEMP/usage.md"
+          code=$?
+          set -e
+          [ -f "$RUNNER_TEMP/usage.md" ] && cat "$RUNNER_TEMP/usage.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "exitcode=$code" >> "$GITHUB_OUTPUT"
+          # 0 = fine, 3 = over the warning threshold, anything else = error
+          [ "$code" -eq 0 ] || [ "$code" -eq 3 ]
+
+      - name: Open or update the usage warning issue
+        if: steps.report.outputs.exitcode == '3'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="Workers/Pages usage near the free quota"
+          number=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number')
+          if [ -z "$number" ]; then
+            gh issue create --title "$title" --body-file "$RUNNER_TEMP/usage.md"
+            exit 0
+          fi
+          # The report marks each over-threshold UTC day with <!-- usage-warn: DATE -->.
+          # Only comment if it names a day the issue hasn't been told about yet.
+          seen=$(gh issue view "$number" --json body,comments --jq '[.body, .comments[].body] | join("\n")')
+          new=0
+          for marker in $(grep -o 'usage-warn: [0-9-]*' "$RUNNER_TEMP/usage.md" | cut -d' ' -f2); do
+            printf '%s' "$seen" | grep -qF "usage-warn: $marker" || new=1
+          done
+          if [ "$new" = 1 ]; then gh issue comment "$number" --body-file "$RUNNER_TEMP/usage.md"
+          else echo "Already reported these days on issue #$number; not commenting again."; fi

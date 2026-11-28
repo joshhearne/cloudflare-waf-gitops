@@ -1,0 +1,13 @@
+# Trusted IPs: these skip the custom rules and rate limiting, and CI refuses any
+# blocked entry that would cover one of them. The detector never flags them.
+#
+# Add your own addresses here BEFORE turning on rate limiting or the detector:
+#   - your servers that call your sites (APIs, webhooks)
+#   - office and home IPs
+#   - uptime monitors you use
+#
+#   - ip: 203.0.113.10
+#     comment: 2026-01-15 API server
+#
+# Same format as blocked-ips.yaml (ip only, no asn). An empty list is `[]`.
+[]

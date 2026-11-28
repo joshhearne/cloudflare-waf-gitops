@@ -1,0 +1,124 @@
+name: detect-scanners
+
+# Hourly at :41 UTC, started by the Cloudflare Worker "cloudflare-waf-gitops-scheduler"
+# (worker/scheduler.js, terraform/scheduler.tf). GitHub's own scheduled events
+# are often delayed or dropped, so this workflow has no GitHub schedule.
+# Run it by hand any time: Actions -> detect-scanners -> Run workflow.
+#
+# Each run reads the last 24 h of Cloudflare traffic, finds IPs probing for
+# backup files, secrets or admin pages, and sorts them into tiers
+# (scripts/detect_scanners.py, docs/observability.md):
+#   - confident findings -> PR on auto/block-confirmed, adding only to
+#     blocked-ips-auto.yaml. Its tofu plan run merges and applies it if the
+#     plan changes nothing but the block list.
+#   - everything else    -> PR on auto/block-scanners (blocked-ips.yaml), with
+#     your review requested. Nothing in it is blocked until you merge.
+#
+# Off until you set the repository variable DETECT_ENABLED = true.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write       # push the auto/block-scanners branch
+  pull-requests: write  # open the PR and request review
+  actions: write        # start the tofu plan on the PR branch
+
+concurrency:
+  group: detect-scanners
+  cancel-in-progress: true
+
+jobs:
+  detect:
+    if: vars.DETECT_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install --quiet pyyaml
+
+      # AbuseIPDB lookups from earlier runs (kept 24 h by the script), so each
+      # IP is looked up about once a day instead of every hour.
+      - name: Restore AbuseIPDB lookup cache
+        uses: actions/cache/restore@v5
+        with:
+          path: .abuseipdb-cache
+          key: abuseipdb-lookups-${{ github.run_id }}
+          restore-keys: abuseipdb-lookups-
+
+      - name: Look for scanners
+        id: detect
+        env:
+          CLOUDFLARE_ANALYTICS_TOKEN: ${{ secrets.CLOUDFLARE_ANALYTICS_TOKEN }}
+          ABUSEIPDB_API_KEY: ${{ secrets.ABUSEIPDB_API_KEY }}   # optional: reputation lookups
+          ABUSEIPDB_CACHE: .abuseipdb-cache/lookups.json   # watch.json is kept beside it
+          DETECT_HOURS: ${{ vars.DETECT_HOURS || '24' }}
+          AUTO_MAX: ${{ vars.AUTO_MAX || '25' }}            # auto-blocks per AUTO_WINDOW_HOURS
+          AUTO_WINDOW_HOURS: ${{ vars.AUTO_WINDOW_HOURS || '6' }}
+          ABUSE_FLAG_SCORE: ${{ vars.ABUSE_FLAG_SCORE || '90' }}
+          HOME_COUNTRIES: ${{ vars.HOME_COUNTRIES }}         # e.g. "US": home connections elsewhere may be auto-blocked
+        run: |
+          python3 scripts/detect_scanners.py --summary "$RUNNER_TEMP/summary.md" \
+            --auto-summary "$RUNNER_TEMP/auto-summary.md"
+          if [ -f "$RUNNER_TEMP/summary.md" ]; then echo "review=true" >> "$GITHUB_OUTPUT"; fi
+          if [ -f "$RUNNER_TEMP/auto-summary.md" ]; then echo "auto=true" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Save AbuseIPDB lookup cache and watchlist
+        if: always() && hashFiles('.abuseipdb-cache/*.json') != ''
+        uses: actions/cache/save@v5
+        with:
+          path: .abuseipdb-cache
+          key: abuseipdb-lookups-${{ github.run_id }}
+
+      - name: Check the edited files
+        if: steps.detect.outputs.review == 'true' || steps.detect.outputs.auto == 'true'
+        run: python3 scripts/validate_ips.py
+
+      # Each PR commits only its own file; create-pull-request stashes the
+      # other change and puts it back, so the two steps don't mix.
+      - name: Open or update the auto-block PR
+        id: auto
+        if: steps.detect.outputs.auto == 'true' && github.ref == 'refs/heads/main'
+        uses: peter-evans/create-pull-request@v8
+        with:
+          token: ${{ github.token }}
+          branch: auto/block-confirmed
+          delete-branch: true
+          commit-message: "Auto-block confirmed scanners"
+          title: "Auto-block confirmed scanners (merges itself)"
+          body-path: ${{ runner.temp }}/auto-summary.md
+          add-paths: blocked-ips-auto.yaml
+
+      - name: Open or update the review PR
+        id: cpr
+        if: steps.detect.outputs.review == 'true' && github.ref == 'refs/heads/main'
+        uses: peter-evans/create-pull-request@v8
+        with:
+          token: ${{ github.token }}
+          reviewers: ${{ vars.DETECT_REVIEWERS || github.repository_owner }}   # comma-separated GitHub users
+          branch: auto/block-scanners
+          delete-branch: true
+          commit-message: "Block IPs found probing Cloudflare zones"
+          title: "Block scanner IPs (automated)"
+          body-path: ${{ runner.temp }}/summary.md
+          add-paths: blocked-ips.yaml
+
+      # A PR opened with the built-in token doesn't trigger the tofu workflow's
+      # pull_request run, but a workflow_dispatch does. The plan's check run
+      # lands on the PR's head commit and the plan is posted on the PR. For the
+      # auto-block PR, auto_merge=true lets that run merge and apply it.
+      - name: Start the tofu plan (and auto-merge) on the auto-block PR
+        if: steps.auto.outputs.pull-request-operation == 'created' || steps.auto.outputs.pull-request-operation == 'updated'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.auto.outputs.pull-request-number }}
+        run: gh workflow run tofu.yml --repo "$GITHUB_REPOSITORY" --ref auto/block-confirmed -f pr_number="$PR_NUMBER" -f auto_merge=true
+
+      - name: Start the tofu plan on the review PR
+        if: steps.cpr.outputs.pull-request-operation == 'created' || steps.cpr.outputs.pull-request-operation == 'updated'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.cpr.outputs.pull-request-number }}
+        run: gh workflow run tofu.yml --repo "$GITHUB_REPOSITORY" --ref auto/block-scanners -f pr_number="$PR_NUMBER"

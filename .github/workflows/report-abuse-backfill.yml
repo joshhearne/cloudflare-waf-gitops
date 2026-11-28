@@ -1,0 +1,48 @@
+name: report-abuse-backfill
+
+# One-time, run by hand: report every scanner the detector already added to
+# blocked-ips.yaml (single addresses whose comment says "auto-detected") to
+# AbuseIPDB. New blocks are reported automatically by the apply job; this is
+# only for the ones blocked before that existed.
+#
+# Actions -> report-abuse-backfill -> Run workflow. The first run is a dry run
+# (lists what would be reported); run it again with dry_run = false to send.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "true = only list what would be reported; false = send the reports"
+        required: true
+        default: "true"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: report-abuse-backfill
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install --quiet pyyaml
+
+      - name: Report existing auto-detected scanners
+        env:
+          ABUSEIPDB_API_KEY: ${{ secrets.ABUSEIPDB_API_KEY }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" = "false" ]; then
+            [ -n "$ABUSEIPDB_API_KEY" ] || { echo "::error::ABUSEIPDB_API_KEY secret is not set."; exit 1; }
+            python3 scripts/report_abuse.py --backfill blocked-ips.yaml blocked-ips-auto.yaml
+          else
+            python3 scripts/report_abuse.py --backfill blocked-ips.yaml blocked-ips-auto.yaml --dry-run
+            echo
+            echo "Dry run only. Run again with dry_run = false to send these reports."
+          fi
