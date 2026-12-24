@@ -13,10 +13,10 @@ locals {
 
   # UTC. Each entry must have a matching key in JOBS in worker/scheduler.js.
   scheduler_crons = [
-    "41 * * * *", # detect-scanners, hourly
-    "23 0 * * *", # usage-report, daily just after the 00:00 UTC quota reset
-    "17 7 * * *", # tofu drift check, nightly
-    "53 5 * * *", # sync-spamhaus, daily (only does anything with SPAMHAUS_ENABLED)
+    "41 */3 * * *", # detect-scanners, every 3 hours
+    "23 0 * * *",   # usage-report, daily just after the 00:00 UTC quota reset
+    "17 7 * * *",   # tofu drift check, nightly
+    "53 5 * * *",   # sync-spamhaus, daily (only does anything with SPAMHAUS_ENABLED)
   ]
 }
 

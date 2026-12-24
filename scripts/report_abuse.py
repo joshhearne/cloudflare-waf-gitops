@@ -4,8 +4,8 @@
 Compares the block files (blocked-ips.yaml and blocked-ips-auto.yaml) before
 and after a merge and reports each IP that the merge added, if it is a single address the detector flagged (its comment
 says "auto-detected"). Ranges, ASN entries and hand-added IPs are not
-reported. It runs in the apply job, so only after a merged PR: one you
-reviewed, or an auto-block PR whose plan passed.
+reported. It runs after a merged PR you reviewed (blocklist.yml) or after the
+detector's own auto-block commit (detect-scanners.yml).
 
 Reports carry the evidence (request counts and the kind of paths probed) but
 none of your domain or subdomain names: AbuseIPDB reports are public.

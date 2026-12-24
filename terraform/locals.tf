@@ -1,16 +1,12 @@
 locals {
   # An empty file must contain `[]`; a file with only comments fails to parse,
   # which is deliberate: a broken file stops the plan instead of emptying the list.
-  # blocked-ips-auto.yaml holds what the detector blocked on its own, and
-  # blocked-ips-spamhaus.yaml the Spamhaus DROP ranges; all feed the same list.
-  blocked_entries = concat(
-    coalesce(yamldecode(file("${path.module}/../blocked-ips.yaml")), []),
-    coalesce(yamldecode(file("${path.module}/../blocked-ips-auto.yaml")), []),
-    coalesce(yamldecode(file("${path.module}/../blocked-ips-spamhaus.yaml")), []),
-  )
+  # Only ASN entries are read here: they're written into the block rule's
+  # expression. IP entries (all three block files) go to the list through
+  # scripts/sync_list.py, not OpenTofu (see .github/workflows/blocklist.yml).
+  blocked_entries = coalesce(yamldecode(file("${path.module}/../blocked-ips.yaml")), [])
   allowed_entries = coalesce(yamldecode(file("${path.module}/../allowed-ips.yaml")), [])
 
-  blocked_ips  = [for e in local.blocked_entries : e if try(e.ip, null) != null]
   blocked_asns = [for e in local.blocked_entries : tonumber(e.asn) if try(e.asn, null) != null]
   allowed_ips  = [for e in local.allowed_entries : tostring(e.ip)]
 
@@ -21,7 +17,7 @@ locals {
   trusted_expr = "(ip.src in {${join(" ", local.allowed_ips)}})"
 
   block_list_expr = join(" or ", compact([
-    format("(ip.src in $%s)", cloudflare_list.blocked.name),
+    format("(ip.src in $%s)", var.blocked_list_name),
     length(local.blocked_asns) > 0 ? "(ip.src.asnum in {${join(" ", local.blocked_asns)}})" : "",
   ]))
 
