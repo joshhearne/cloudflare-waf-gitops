@@ -1,0 +1,152 @@
+name: blocklist
+
+# The Cloudflare IP list (blocked_ip_addresses) is pushed by
+# scripts/sync_list.py, not OpenTofu: with Spamhaus DROP in it the list holds
+# ~2,000 items, and OpenTofu re-read all of them on every plan and apply
+# (about five minutes a run). sync_list.py replaces the items in one call.
+#
+# Who writes the block files, and how each reaches Cloudflare:
+#   blocked-ips.yaml           you, or the detector's review PR -> merge -> this
+#                              workflow's push run applies it (and reports new
+#                              single IPs to AbuseIPDB)
+#   blocked-ips-auto.yaml      the detector commits to main and applies in its
+#                              own run (detect-scanners.yml)
+#   blocked-ips-spamhaus.yaml  the DROP sync commits to main and applies in its
+#                              own run (sync-spamhaus.yml)
+# Commits made with the built-in token don't start push runs, so the bots'
+# commits don't run this workflow a second time.
+#
+# PR touching a block file -> diff against the live list, posted on the PR
+# dispatch with pr_number   -> same, for PRs the bots open (detect-scanners)
+# dispatch with apply=true  -> apply main now (e.g. after fixing the list by hand)
+# The nightly drift check (tofu.yml, drift_check=true) also compares the list.
+# Nothing runs until the repository variable CLOUDFLARE_ACCOUNT_ID is set.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "blocked-ips*.yaml"
+      - "scripts/sync_list.py"
+  push:
+    branches: [main]
+    paths:
+      - "blocked-ips*.yaml"
+      - "scripts/sync_list.py"
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "PR to post the list diff on (optional)"
+        required: false
+        default: ""
+      apply:
+        description: "Apply main's block files to the list now"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  pull-requests: write
+
+env:
+  CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+  CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+
+jobs:
+  diff:
+    if: >-
+      vars.CLOUDFLARE_ACCOUNT_ID != '' &&
+      (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.apply != 'true'))
+    runs-on: ubuntu-latest
+    concurrency:
+      group: blocklist-diff-${{ github.event.pull_request.number || inputs.pr_number || github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install --quiet pyyaml
+      - name: Check the block files
+        run: python3 scripts/validate_ips.py
+      - name: Compare with the live list
+        run: python3 scripts/sync_list.py --diff --summary "$RUNNER_TEMP/diff.md"
+
+      - name: Post the diff on the PR
+        if: github.event_name == 'pull_request' || inputs.pr_number != ''
+        uses: actions/github-script@v8
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          DIFF_FILE: ${{ runner.temp }}/diff.md
+        with:
+          script: |
+            const fs = require('fs');
+            const diff = fs.existsSync(process.env.DIFF_FILE) ? fs.readFileSync(process.env.DIFF_FILE, 'utf8') : '(no summary; see the log)';
+            const marker = '<!-- blocklist-diff -->';
+            const body = `${marker}\n### Block list change\n${diff}\n\nMerging applies this to the Cloudflare list.`;
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number || Number(process.env.PR_NUMBER);
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+            const old = comments.find(c => c.body.startsWith(marker));
+            if (old) await github.rest.issues.updateComment({ owner, repo, comment_id: old.id, body });
+            else await github.rest.issues.createComment({ owner, repo, issue_number, body });
+
+  apply:
+    if: >-
+      vars.CLOUDFLARE_ACCOUNT_ID != '' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.apply == 'true'))
+    runs-on: ubuntu-latest
+    environment: production
+    # Shared with detect-scanners and sync-spamhaus: one list update at a time.
+    concurrency:
+      group: blocklist
+      cancel-in-progress: false
+    steps:
+      # As in tofu.yml: branch protection isn't enforced on a private repo
+      # without a paid plan, so only apply pushes that came through a merged
+      # PR, or carry [direct-apply] in the commit message.
+      - name: Only apply merged pull requests
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          if printf '%s' "$COMMIT_MSG" | grep -qF '[direct-apply]'; then
+            echo "::warning::[direct-apply] in the commit message: applying a direct push without a PR."
+            exit 0
+          fi
+          for attempt in 1 2 3; do
+            pr=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+              --jq '[.[] | select(.merged_at != null and .base.ref == "main")][0].number // empty')
+            if [ -n "$pr" ]; then
+              echo "Commit $GITHUB_SHA came from merged PR #$pr."
+              exit 0
+            fi
+            sleep 10  # GitHub can take a moment to link a fresh merge commit to its PR
+          done
+          echo "::error::Direct push to main ($GITHUB_SHA): not applied. Open a PR, then merge it. To apply anyway, push a commit with [direct-apply] in the message."
+          exit 1
+
+      - uses: actions/checkout@v5
+        with:
+          ref: main        # a dispatch applies main as it is now
+          fetch-depth: 2   # the report step compares with the previous commit
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install --quiet pyyaml
+      - name: Check the block files
+        run: python3 scripts/validate_ips.py
+      - name: Apply to the Cloudflare list
+        run: python3 scripts/sync_list.py --apply --summary "$GITHUB_STEP_SUMMARY"
+
+      # Report the single IPs this merge added to blocked-ips.yaml (the
+      # detector's review PR) to AbuseIPDB, so other networks see them too.
+      # No domain names in the reports. Skipped if ABUSEIPDB_API_KEY isn't
+      # set; never fails the job.
+      - name: Report newly blocked scanners to AbuseIPDB
+        if: github.event_name == 'push'
+        env:
+          ABUSEIPDB_API_KEY: ${{ secrets.ABUSEIPDB_API_KEY }}
+        run: |
+          git show HEAD^1:blocked-ips.yaml > "$RUNNER_TEMP/before.yaml" 2>/dev/null || echo "[]" > "$RUNNER_TEMP/before.yaml"
+          python3 scripts/report_abuse.py --before "$RUNNER_TEMP/before.yaml" --after blocked-ips.yaml

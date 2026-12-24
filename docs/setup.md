@@ -115,7 +115,6 @@ ready-made `import { }` blocks.
 
 Open a PR with these changes. In the plan comment, expect:
 
-- `cloudflare_list.blocked` **will be created**, or **imported** if you had one.
 - `cloudflare_ruleset.custom_firewall["…"]`: **created**, or **imported** then **updated in
   place** (your old block rule replaced by `block_ip_list`, the probe rule added).
 - The scheduler Worker and its cron trigger: **will be created**.
@@ -124,10 +123,15 @@ Open a PR with these changes. In the plan comment, expect:
 
 Merge. After the apply succeeds, delete `imports.tf` in a follow-up PR.
 
+The IP list (`blocked_ip_addresses` by default) isn't managed by OpenTofu:
+`scripts/sync_list.py` pushes the block files to it in one API call, and creates it if it
+doesn't exist. The apply job runs it before `tofu apply`, so the list is there before the
+rule that uses it. A PR that changes a block file also gets a "Block list change" comment.
+
 ## 7. The scheduler's GitHub token
 
 The first apply created the Worker **`cloudflare-waf-gitops-scheduler`**. It starts the
-hourly detector, the daily usage report and the nightly drift check. It needs a GitHub
+detector (every 3 hours), the daily usage report and the nightly drift check. It needs a GitHub
 token, set by hand so it never appears in Git or in the state:
 
 1. GitHub → Settings → Developer settings → **Fine-grained tokens** → Generate new token.
@@ -138,7 +142,7 @@ token, set by hand so it never appears in Git or in the state:
 2. Cloudflare → Workers & Pages → **cloudflare-waf-gitops-scheduler** → Settings →
    Variables and Secrets → Add → type **Secret**, name **`GITHUB_TOKEN`**, value: the token.
 
-Check Workers & Pages → the Worker → **Logs** after the next hour: each run logs
+Check Workers & Pages → the Worker → **Logs** after the next run (every 3 hours, at :41): each run logs
 "Dispatched detect-scanners.yml".
 
 ## 8. Detector and AbuseIPDB (optional, recommended)
@@ -158,30 +162,31 @@ How it decides what to block: [docs/observability.md](observability.md).
 
 **Spamhaus DROP** (optional, recommended): set the repository variable
 **`SPAMHAUS_ENABLED`** = `true`, then run Actions → sync-spamhaus once. It adds Spamhaus's
-list of hijacked and criminal netblocks (about 1,800 ranges) to the block list through a
-PR that merges itself, and keeps it in sync daily. No account or key needed.
+list of hijacked and criminal netblocks (about 1,800 ranges) to the block list, committed
+and pushed in the same run, and keeps it in sync daily. No account or key needed.
 
 ## 9. Protect `main`
 
 Settings → Rules → Rulesets → New branch ruleset; target: default branch:
 
-- **Require a pull request before merging**, with **required approvals: 0**. GitHub never
-  lets an author approve their own PR, so requiring an approval would block a solo
-  maintainer's PRs, and the detector's auto-block PRs.
-- **Require status checks to pass**: add **`plan`**.
 - **Block force pushes** and **Restrict deletions**.
 
-**On a private repo without a paid GitHub plan, rulesets aren't enforced**, so a direct
-push to `main` is still possible. The apply job covers that: it only applies commits that
-came from a merged PR. A direct push fails the run with "Direct push to main: not
-applied" and changes nothing in Cloudflare. To apply a direct push deliberately (an
-emergency), put `[direct-apply]` in its commit message.
+Don't add **Require a pull request** or **Require status checks** here. The detector and
+the Spamhaus sync commit their own files straight to `main` with the built-in token (that
+is what keeps them cheap), and where rulesets are enforced (public repos, or a paid plan)
+those two rules would refuse their pushes. Their runs would then fail with "Couldn't push
+... to main".
 
-One kind of PR merges itself: the detector's **auto-block PR** (branch
-`auto/block-confirmed`). It is merged only if it was opened by the bot on that branch,
-only adds lines to `blocked-ips-auto.yaml`, and its plan changes nothing but the block
-list. Everything else waits for you. The nightly drift check fails, and GitHub emails
-you, if anyone changes these rules in the dashboard.
+What keeps changes reviewed instead is the apply jobs in `tofu.yml` and `blocklist.yml`:
+they only apply commits that came from a merged PR. A direct push fails the run with
+"Direct push to main: not applied" and changes nothing in Cloudflare. To apply a direct
+push deliberately (an emergency), put `[direct-apply]` in its commit message.
+
+The bots never go through those jobs, and each one only edits its own file:
+`blocked-ips-auto.yaml` (the detector, adding lines only) and `blocked-ips-spamhaus.yaml`
+(the DROP sync). They push the list themselves in the same run. Everything else, including
+the detector's review PR, waits for you. The nightly drift check fails, and GitHub emails
+you, if anyone changes these rules or the block list in the dashboard.
 
 ## 10. Worth checking outside this repo
 

@@ -101,7 +101,7 @@ def order(key: str):
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true", help="print the changes, don't write the file")
-    ap.add_argument("--summary", default="", help="write a PR body here when anything changed")
+    ap.add_argument("--summary", default="", help="write a commit message body here when anything changed")
     args = ap.parse_args()
 
     records, all_meta = [], True
@@ -162,8 +162,8 @@ def main() -> int:
             f"(now {len(wanted)}; the whole Cloudflare list holds {total} of 10,000).",
             "",
             "DROP lists netblocks that are hijacked or run by criminal operations, so no real "
-            "visitor comes from them. **This PR merges and applies itself** once its plan shows "
-            "only the block list changing. It only edits `blocked-ips-spamhaus.yaml`.",
+            "visitor comes from them. Committed to main and pushed to the Cloudflare list by the "
+            "sync run. It only edits `blocked-ips-spamhaus.yaml`.",
             "",
         ]
         if added:

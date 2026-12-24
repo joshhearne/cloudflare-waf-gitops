@@ -1,9 +1,5 @@
-output "blocked_list_id" {
-  value = cloudflare_list.blocked.id
-}
-
-output "blocked_entry_count" {
-  value = length(local.blocked_ips) + length(local.blocked_asns)
+output "blocked_asn_count" {
+  value = length(local.blocked_asns)
 }
 
 output "custom_firewall_rules" {

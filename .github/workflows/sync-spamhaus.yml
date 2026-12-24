@@ -5,22 +5,22 @@ name: sync-spamhaus
 # Actions -> sync-spamhaus -> Run workflow.
 #
 # Downloads Spamhaus DROP (hijacked and criminal netblocks, free for any use)
-# and rewrites blocked-ips-spamhaus.yaml. When DROP changed, it opens (or
-# updates) a PR on auto/spamhaus-drop and starts its tofu plan with
-# auto_merge=true: the plan run merges and applies it if the plan changes
-# nothing but the block list and the PR edits nothing but that file.
+# and rewrites blocked-ips-spamhaus.yaml. When DROP changed, it commits the
+# file straight to main and pushes the Cloudflare list with
+# scripts/sync_list.py, in this run. No PR, no OpenTofu run. sync_list.py
+# refuses to drop more than half the list at once, so a broken download can't
+# empty it.
 #
 # Off until you set the repository variable SPAMHAUS_ENABLED = true.
 on:
   workflow_dispatch:
 
 permissions:
-  contents: write       # push the auto/spamhaus-drop branch
-  pull-requests: write  # open the PR
-  actions: write        # start the tofu plan on the PR branch
+  contents: write       # commit blocked-ips-spamhaus.yaml to main
 
+# Shared with detect-scanners and the blocklist apply: one list update at a time.
 concurrency:
-  group: sync-spamhaus
+  group: blocklist
   cancel-in-progress: false
 
 jobs:
@@ -45,22 +45,30 @@ jobs:
         if: steps.sync.outputs.changed == 'true'
         run: python3 scripts/validate_ips.py
 
-      - name: Open or update the PR
-        id: cpr
+      # A commit made with the built-in token doesn't start push runs.
+      - name: Commit to main
+        id: commit
         if: steps.sync.outputs.changed == 'true' && github.ref == 'refs/heads/main'
-        uses: peter-evans/create-pull-request@v8
-        with:
-          token: ${{ github.token }}
-          branch: auto/spamhaus-drop
-          delete-branch: true
-          commit-message: "Sync Spamhaus DROP"
-          title: "Sync Spamhaus DROP (merges itself)"
-          body-path: ${{ runner.temp }}/summary.md
-          add-paths: blocked-ips-spamhaus.yaml
-
-      - name: Start the tofu plan (and auto-merge) on the PR
-        if: steps.cpr.outputs.pull-request-operation == 'created' || steps.cpr.outputs.pull-request-operation == 'updated'
         env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ steps.cpr.outputs.pull-request-number }}
-        run: gh workflow run tofu.yml --repo "$GITHUB_REPOSITORY" --ref auto/spamhaus-drop -f pr_number="$PR_NUMBER" -f auto_merge=true
+          SUMMARY: ${{ runner.temp }}/summary.md
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add blocked-ips-spamhaus.yaml
+          { echo "Sync Spamhaus DROP"; echo; cat "$SUMMARY"; } | git commit -q -F -
+          for attempt in 1 2 3 4; do
+            git pull -q --rebase --autostash origin main && git push -q origin HEAD:main && exit 0
+            git rebase --abort 2>/dev/null || true
+            sleep $((attempt * 10))
+          done
+          echo "::error::Couldn't push the DROP commit to main. A ruleset requiring PRs or status checks on main refuses it (docs/setup.md, step 9)."
+          exit 1
+
+      - name: Apply to the Cloudflare list
+        if: steps.commit.outcome == 'success'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/sync_list.py --apply --summary "$GITHUB_STEP_SUMMARY"

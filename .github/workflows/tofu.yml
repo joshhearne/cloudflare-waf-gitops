@@ -3,23 +3,22 @@ name: tofu
 # PR to main      -> check the IP files, tofu plan, plan posted as a PR comment
 # dispatch        -> same plan on any branch; posted on the PR given as pr_number
 # merge to main   -> tofu apply (only for commits from a merged PR; see the apply job)
-# auto-block PR   -> detect-scanners dispatches with auto_merge=true: if the plan
-#                    only adds to the block list, the auto_merge job merges the
-#                    PR and dispatches apply=true on main (a merge made with the
-#                    built-in token doesn't start a push run)
+# nightly         -> plan only, started by the Cloudflare scheduler Worker with
+#                    drift_check=true; fails (and GitHub emails you) if someone
+#                    changed Cloudflare in the dashboard, since Git is the source of truth.
+#                    Also compares the block list (scripts/sync_list.py).
+#
 # Nothing runs until the repository variable CLOUDFLARE_ACCOUNT_ID is set
 # (docs/setup.md), so a fresh copy of the template doesn't fail on every push.
 #
-# nightly         -> plan only, started by the Cloudflare scheduler Worker with
-#                    drift_check=true; fails (and GitHub emails you) if someone
-#                    changed Cloudflare in the dashboard, since Git is the source of truth
+# The block list's items aren't in OpenTofu: scripts/sync_list.py pushes them
+# (blocklist.yml, and the detector and DROP sync runs). OpenTofu manages the
+# rules that reference the list by name.
 on:
   pull_request:
     branches: [main]
   push:
     branches: [main]
-  # Also started by detect-scanners on its PR branch: a PR opened with the
-  # built-in token doesn't trigger pull_request runs, but a dispatch does.
   workflow_dispatch:
     inputs:
       pr_number:
@@ -28,14 +27,6 @@ on:
         default: ""
       drift_check:
         description: "Fail if Cloudflare differs from Git (the nightly check sets this)"
-        required: false
-        default: ""
-      auto_merge:
-        description: "Merge the detector's auto-block PR if the plan only adds to the block list"
-        required: false
-        default: ""
-      apply:
-        description: "Apply main (the auto_merge job sets this; still only for commits from a merged PR)"
         required: false
         default: ""
 
@@ -60,11 +51,8 @@ env:
 
 jobs:
   plan:
-    if: vars.CLOUDFLARE_ACCOUNT_ID != '' && github.event_name != 'push' && inputs.apply != 'true'
+    if: vars.CLOUDFLARE_ACCOUNT_ID != '' && github.event_name != 'push'
     runs-on: ubuntu-latest
-    outputs:
-      list_only: ${{ steps.scope.outputs.list_only }}
-      adds_only: ${{ steps.scope.outputs.adds_only }}
     defaults:
       run:
         working-directory: terraform
@@ -116,31 +104,6 @@ jobs:
           # 0 = no changes, 2 = changes, 1 = error
           [ "$code" -ne 1 ]
 
-      # For auto-merge: list_only = the one change is the block list;
-      # adds_only = also, every address already on it stays on it.
-      - name: Check what the plan changes
-        id: scope
-        if: inputs.auto_merge == 'true' && steps.plan.outputs.exitcode == '2'
-        run: |
-          tofu show -json tfplan > plan.json
-          python3 - <<'PY'
-          import json, os
-          rc = [r for r in json.load(open("plan.json")).get("resource_changes", [])
-                if r["change"]["actions"] != ["no-op"]]
-          only = (len(rc) == 1 and rc[0]["address"] == "cloudflare_list.blocked"
-                  and rc[0]["change"]["actions"] == ["update"])
-          adds = False
-          if only:
-              ips = lambda side: {i.get("ip") for i in (rc[0]["change"].get(side) or {}).get("items") or []}
-              before, after = ips("before"), ips("after")
-              adds = before <= after
-              print(f"Plan changes only the block list: +{len(after - before)} / -{len(before - after)} addresses")
-          else:
-              print("Plan changes more than the block list:", [r["address"] for r in rc])
-          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write(f"list_only={'true' if only else 'false'}\nadds_only={'true' if adds else 'false'}\n")
-          PY
-
       - name: Post plan on the PR
         if: >-
           always() && steps.plan.outcome != 'skipped' &&
@@ -169,68 +132,35 @@ jobs:
             if (old) await github.rest.issues.updateComment({ owner, repo, comment_id: old.id, body });
             else await github.rest.issues.createComment({ owner, repo, issue_number, body });
 
-      - name: Fail on drift (nightly)
-        if: github.event_name == 'workflow_dispatch' && inputs.drift_check == 'true' && steps.plan.outputs.exitcode == '2'
+      - name: Compare the block list (nightly)
+        id: list
+        if: github.event_name == 'workflow_dispatch' && inputs.drift_check == 'true'
+        working-directory: .
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          echo "::error::Cloudflare differs from Git. Someone changed it in the dashboard, or a merge failed to apply. Read the plan above."
+          set +e
+          python3 scripts/sync_list.py --diff --fail-on-diff --summary "$GITHUB_STEP_SUMMARY"
+          code=$?
+          set -e
+          echo "exitcode=$code" >> "$GITHUB_OUTPUT"
+          [ "$code" -eq 0 ] || [ "$code" -eq 3 ]
+
+      - name: Fail on drift (nightly)
+        if: >-
+          github.event_name == 'workflow_dispatch' && inputs.drift_check == 'true' &&
+          (steps.plan.outputs.exitcode == '2' || steps.list.outputs.exitcode == '3')
+        run: |
+          if [ "${{ steps.plan.outputs.exitcode }}" = "2" ]; then
+            echo "::error::Cloudflare differs from Git. Someone changed it in the dashboard, or a merge failed to apply. Read the plan above."
+          fi
+          if [ "${{ steps.list.outputs.exitcode }}" = "3" ]; then
+            echo "::error::The block list differs from the block files. Run the blocklist workflow with apply=true to fix it."
+          fi
           exit 1
 
-  # Merges a bot PR whose plan changes nothing but the block list, after
-  # checking that it is exactly what the bot makes: opened by the bot, on one
-  # of its branches, the plan ran on its current head, and it edits only that
-  # branch's file:
-  #   auto/block-confirmed -> blocked-ips-auto.yaml, adding lines only (detector)
-  #   auto/spamhaus-drop   -> blocked-ips-spamhaus.yaml, adds and removals (DROP sync)
-  auto_merge:
-    needs: plan
-    if: >-
-      github.event_name == 'workflow_dispatch' && inputs.auto_merge == 'true' &&
-      inputs.pr_number != '' && needs.plan.outputs.list_only == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write       # merge
-      pull-requests: write  # merge
-      actions: write        # dispatch the apply
-    env:
-      GH_TOKEN: ${{ github.token }}
-      PR: ${{ inputs.pr_number }}
-      ADDS_ONLY: ${{ needs.plan.outputs.adds_only }}
-    steps:
-      - name: Check the PR
-        run: |
-          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
-          author=$(jq -r .user.login <<<"$pr"); head=$(jq -r .head.ref <<<"$pr")
-          sha=$(jq -r .head.sha <<<"$pr"); state=$(jq -r .state <<<"$pr"); base=$(jq -r .base.ref <<<"$pr")
-          files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" \
-            --jq '[.[] | "\(.filename) \(.status)"] | join(",")')
-          # Removed lines: none, except the `[]` placeholder of an empty file.
-          removed=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" \
-            --jq '[.[].patch // "" | split("\n")[] | select(startswith("-") and . != "-[]")] | length')
-          echo "author=$author head=$head base=$base state=$state sha=$sha files=$files"
-          fail() { echo "::error::Not auto-merging PR #$PR: $1"; exit 1; }
-          [ "$author" = "github-actions[bot]" ] || fail "opened by $author, not the bot"
-          case "$head" in
-            auto/block-confirmed) file=blocked-ips-auto.yaml; may_remove=false ;;
-            auto/spamhaus-drop)   file=blocked-ips-spamhaus.yaml; may_remove=true ;;
-            *) fail "branch $head is not one of the bot's auto-merge branches" ;;
-          esac
-          [ "$base" = "main" ] && [ "$state" = "open" ] || fail "not an open PR to main"
-          [ "$sha" = "$GITHUB_SHA" ]            || fail "the PR changed after this plan ran"
-          [ "$files" = "$file modified" ] || fail "it changes files other than $file ($files)"
-          if [ "$may_remove" = false ]; then
-            [ "$removed" = "0" ]        || fail "it removes $removed line(s) from $file"
-            [ "$ADDS_ONLY" = "true" ]   || fail "its plan removes addresses from the block list"
-          fi
-
-      - name: Merge and start the apply
-        run: |
-          gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --squash --match-head-commit "$GITHUB_SHA"
-          gh workflow run tofu.yml --repo "$GITHUB_REPOSITORY" --ref main -f apply=true
-
   apply:
-    if: >-
-      vars.CLOUDFLARE_ACCOUNT_ID != '' && github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.apply == 'true'))
+    if: vars.CLOUDFLARE_ACCOUNT_ID != '' && github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-latest
     environment: production
     defaults:
@@ -265,8 +195,6 @@ jobs:
           exit 1
 
       - uses: actions/checkout@v5
-        with:
-          fetch-depth: 2   # the report step compares the block files with the previous commit
 
       - name: Check repository settings
         working-directory: .
@@ -297,21 +225,14 @@ jobs:
           tofu_version: "1.13.10"
           tofu_wrapper: false
 
-      - run: tofu init
-      - run: tofu apply -auto-approve -no-color
-
-      # Report the scanners this merge just blocked to AbuseIPDB, so other
-      # networks see them too. Only the detector's single-IP findings; no
-      # domain names in the reports. Skipped if ABUSEIPDB_API_KEY isn't set;
-      # never fails the job.
-      - name: Report newly blocked scanners to AbuseIPDB
+      # The block rule references the list by name, so the list must exist
+      # before the first apply. sync_list.py creates it if it's missing (and
+      # otherwise only pushes the block files, as the blocklist workflow does).
+      - name: Make sure the block list exists
         working-directory: .
         env:
-          ABUSEIPDB_API_KEY: ${{ secrets.ABUSEIPDB_API_KEY }}
-        run: |
-          for f in blocked-ips.yaml blocked-ips-auto.yaml; do
-            git show "HEAD^1:$f" > "$RUNNER_TEMP/before-$f" 2>/dev/null || echo "[]" > "$RUNNER_TEMP/before-$f"
-          done
-          python3 scripts/report_abuse.py \
-            --before "$RUNNER_TEMP/before-blocked-ips.yaml" "$RUNNER_TEMP/before-blocked-ips-auto.yaml" \
-            --after blocked-ips.yaml blocked-ips-auto.yaml
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: python3 scripts/sync_list.py --apply
+
+      - run: tofu init
+      - run: tofu apply -auto-approve -no-color

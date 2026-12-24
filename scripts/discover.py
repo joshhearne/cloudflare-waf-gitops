@@ -70,7 +70,7 @@ def main() -> int:
     for lst in lists:
         print(f"  {lst['name']}  kind={lst['kind']}  items={lst.get('num_items')}  id={lst['id']}")
         if lst["name"] == LIST_NAME:
-            imports.append(f'import {{\n  to = cloudflare_list.blocked\n  id = "{account}/{lst["id"]}"\n}}')
+            # Not imported: scripts/sync_list.py manages the list's items by name.
             items, cursor = [], ""
             while True:  # list items use cursor paging, not page numbers
                 data = call(f"/accounts/{account}/rules/lists/{lst['id']}/items", token,
@@ -83,7 +83,7 @@ def main() -> int:
             for it in items:
                 print(f"      - ip: {it.get('ip') or it.get('asn')}\n        comment: {it.get('comment') or ''}")
     if not any(lst["name"] == LIST_NAME for lst in lists):
-        print(f"  (no list named {LIST_NAME}; Terraform will create it)")
+        print(f"  (no list named {LIST_NAME}; scripts/sync_list.py creates it on the first apply)")
 
     zones = [z for z in paged("/zones", token) if z["account"]["id"] == account]
     tfvars = []

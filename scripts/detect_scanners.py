@@ -19,9 +19,9 @@ key, lookups are skipped and only the first two rules apply.
 IPs already covered by blocked-ips.yaml, blocked-ips-auto.yaml,
 blocked-ips-spamhaus.yaml or allowed-ips.yaml are skipped. Each finding is sorted into a tier (see "Tiers"
 below): confident ones are appended to blocked-ips-auto.yaml, with a PR body in
---auto-summary (the workflow merges that PR itself once its plan passes); the
+--auto-summary (the workflow commits it to main and pushes the list); the
 rest are appended to blocked-ips.yaml, with a PR body in --summary, for you to
-review. The watchlist (which addresses were seen on earlier hourly passes, and
+review. The watchlist (which addresses were seen on earlier passes, and
 when auto-blocks happened) is kept in watch.json next to the lookup cache.
 
 Token: Zone > Analytics: Read (all zones you list). Nothing else.
@@ -244,7 +244,7 @@ def network(s: dict) -> str:
 AUTO_MAX = int(os.environ.get("AUTO_MAX", "25"))
 AUTO_WINDOW_HOURS = float(os.environ.get("AUTO_WINDOW_HOURS", "6"))
 TIER4_MIN_PROBES = int(os.environ.get("TIER4_MIN_PROBES", "3"))
-PASS_GAP_MINUTES = 50          # a new pass counts once per hourly run, at most
+PASS_GAP_MINUTES = 50          # a new pass counts once per run, at most
 WATCH_KEEP_HOURS = 72          # forget an address not seen for this long
 HOME_COUNTRIES = {c.strip().upper() for c in os.environ.get("HOME_COUNTRIES", "").split(",") if c.strip()}
 RESIDENTIAL = ("fixed line isp", "mobile isp")
@@ -313,7 +313,7 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="print findings, don't edit the block files")
     ap.add_argument("--summary", default="detect-summary.md", help="where to write the review PR body")
     ap.add_argument("--auto-summary", default="detect-auto-summary.md",
-                    help="where to write the auto-block PR body")
+                    help="where to write the auto-block commit message body")
     args = ap.parse_args()
     for f in (args.summary, args.auto_summary):  # a file left from an earlier run would open a stale PR
         Path(f).unlink(missing_ok=True)
@@ -489,8 +489,8 @@ def main() -> int:
     if auto_entries:
         Path(args.auto_summary).write_text("\n".join([
             f"Automated scan of the last {args.hours} h found {len(auto_entries)} scanner(s) confident enough "
-            "to block without review. **This PR merges and applies itself** once its plan shows only "
-            "the block list changing. It only adds lines to `blocked-ips-auto.yaml`.",
+            "to block without review. Committed to main and pushed to the Cloudflare list by the "
+            "detector run. It only adds lines to `blocked-ips-auto.yaml`.",
             "",
             *header, *auto_rows, "",
             tiers_help, "",
@@ -509,7 +509,7 @@ def main() -> int:
             *header, *review_rows, "",
             tiers_help,
             "Notes: *home/mobile connection* could be a real visitor · *watching (pass 1)* = seen once; "
-            "*confirmed (pass N)* = came back with new probes on a later hourly pass · "
+            "*confirmed (pass N)* = came back with new probes on a later pass · "
             "*no AbuseIPDB data* = the old volume rule, without a reputation check.",
             *([f"⚠ Cloudflare = a Cloudflare WARP/proxy address, shared by many unrelated users. Flagged only "
                f"because it sent ≥ {CLOUDFLARE_MIN_HITS} requests; blocking it can block real visitors."]

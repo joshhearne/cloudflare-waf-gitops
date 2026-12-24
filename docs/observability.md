@@ -7,7 +7,7 @@ Pull traffic data out of Cloudflare, look for repeat offenders, such as lots of
 or send you a PR to merge. **It does both, by confidence:**
 
 - **Automatic blocks for the clear cases.** A scanner that hammers dozens of paths, or
-  one AbuseIPDB already rates ≥ 90% that comes back for a second hourly pass, is blocked
+  one AbuseIPDB already rates ≥ 90% that comes back on a later pass, is blocked
   without waiting for you. The safety rails: never a home or mobile connection in your
   `HOME_COUNTRIES` (it could be a real visitor), never without a reputation check, never
   IPv6 or a Cloudflare address, and at most 25 in any 6 hours.
@@ -21,7 +21,7 @@ or send you a PR to merge. **It does both, by confidence:**
 
 ## What's built: `detect-scanners` workflow
 
-`.github/workflows/detect-scanners.yml` runs **hourly at :41**, started by the Cloudflare
+`.github/workflows/detect-scanners.yml` runs **every 3 hours at :41** (00:41, 03:41, … UTC), started by the Cloudflare
 scheduler Worker (see below). Each run calls `scripts/detect_scanners.py`:
 
 1. It queries Cloudflare's GraphQL Analytics API (`httpRequestsAdaptiveGroups`) for the
@@ -32,23 +32,24 @@ scheduler Worker (see below). Each run calls `scripts/detect_scanners.py`:
      `wp-login`, `phpmyadmin`, …), or
    - got errors on **≥ 40 different paths** (wordlist scanning).
 3. It skips IPs already in `blocked-ips.yaml` or `allowed-ips.yaml`.
-4. It sorts each IP into a tier (below) and opens up to two PRs, each updated in place
-   on later runs:
-   - **Auto-block PR** (branch `auto/block-confirmed`): adds the confident findings to
-     `blocked-ips-auto.yaml`. Its `tofu` plan run merges it and starts the apply, but
-     only if the plan changes nothing except adding addresses to the block list, the PR
-     was opened by the bot on that branch, and it only adds lines to that one file. If
-     any check fails, the PR stays open for you and the run log says why.
-   - **Review PR** (branch `auto/block-scanners`): adds the rest to `blocked-ips.yaml`,
-     **requests your review** and starts the plan. Nothing in it is blocked until you merge.
+4. It sorts each IP into a tier (below):
+   - **Auto-blocks:** the confident findings are added to `blocked-ips-auto.yaml`
+     (lines added only), committed straight to `main`, pushed to the Cloudflare list by
+     `scripts/sync_list.py` and reported to AbuseIPDB, all in the same run. No PR and no
+     OpenTofu run, so each one costs well under a minute of Actions time.
+   - **Review PR** (branch `auto/block-scanners`, updated in place on later runs): adds
+     the rest to `blocked-ips.yaml`, **requests your review**, and the **blocklist**
+     workflow comments the list change on it. Nothing in it is blocked until you merge;
+     the merge applies it and reports its single IPs to AbuseIPDB.
 
 The review request is the notification: GitHub sends it to your phone as "review
-requested". Check the table and the plan, delete any entry you don't want, and merge.
-Auto-blocks don't notify you; they show up as merged PRs and in `blocked-ips-auto.yaml`.
+requested". Check the table, delete any entry you don't want, and merge.
+Auto-blocks don't notify you; they show up as "Auto-block confirmed scanners" commits on
+`main` (the commit message holds the table) and in the detector run's summary.
 
 ### Tiers
 
-A **pass** is one hourly run. **Volume** is high at ≥ 10 backup/secret/admin probes or
+A **pass** is one run (every 3 hours). **Volume** is high at ≥ 10 backup/secret/admin probes or
 ≥ 40 distinct error paths in 24 h. **Certainty** is high at an AbuseIPDB score ≥ 90%.
 **Home** means AbuseIPDB's connection type is Fixed Line ISP or Mobile ISP.
 
@@ -117,13 +118,13 @@ Without the key, lookups are skipped and detection works as before.
 
 ## Reporting scanners to AbuseIPDB
 
-When a block PR is merged (by you, or an auto-block PR by itself), the apply job reports
-each scanner that merge added, from either block file, to
+When you merge a review PR, or the detector commits auto-blocks, the run reports each
+scanner just added to
 [AbuseIPDB](https://www.abuseipdb.com), a shared blocklist that many firewalls and hosting
 providers subscribe to. It's how a blocked scanner gets blocked across a large share of
 the internet, and how its hosting provider hears about it.
 
-- **Only after a merge:** it runs in the apply job, which only runs for merged PRs.
+- **Only once blocked:** after a merged review PR, or after the detector's own auto-block commit.
 - **Only the detector's findings:** single addresses whose comment says `auto-detected`.
   Ranges, `asn:` entries and IPs you add by hand aren't reported.
 - **No identifying details:** reports are public, so they carry the evidence (request
@@ -154,15 +155,15 @@ scheduler Worker, and calls `scripts/sync_spamhaus.py`:
 
 - It downloads the IPv4 and IPv6 lists and rewrites **`blocked-ips-spamhaus.yaml`**:
   new ranges are added, ranges Spamhaus has delisted are removed. A range keeps the date
-  it was first added, so a day with no DROP changes opens no PR.
-- When something changed, it opens (or updates) a PR on `auto/spamhaus-drop` that **merges
-  and applies itself**, like the detector's auto-block PR. The checks: opened by the bot,
-  on that branch, only `blocked-ips-spamhaus.yaml` changed, and the plan changes nothing
-  but the block list. Unlike the detector's PR, it may remove addresses.
+  it was first added, so a day with no DROP changes makes no commit.
+- When something changed, it commits the file straight to `main` and pushes the list with
+  `scripts/sync_list.py` in the same run, like the detector's auto-blocks. Unlike those,
+  it may remove addresses. `sync_list.py` refuses to shrink the list by more than half
+  in one go.
 - **Safety checks**, which fail the run instead of writing the file: fewer than 100 ranges
   or a missing metadata line (a broken download), more than 25% of the current ranges
   removed in one run, or a Cloudflare list over 9,500 items (the free plan allows 10,000).
-- **Skipped:** any range that covers an address in `allowed-ips.yaml` (listed in the PR),
+- **Skipped:** any range that covers an address in `allowed-ips.yaml` (listed in the commit message),
   and ranges already blocked by exactly the same entry in the other block files.
 - The validator lets this file hold IPv4 ranges as wide as /8, since Spamhaus vouches for
   them; the hand-edited file stays capped at /16.
@@ -231,15 +232,15 @@ uses Cloudflare Cron Triggers instead, and each trigger asks GitHub to run one w
 
 | Cron (UTC) | Starts |
 |---|---|
-| `41 * * * *` | `detect-scanners`, hourly at :41 |
+| `41 */3 * * *` | `detect-scanners`, every 3 hours at :41 |
 | `23 0 * * *` | `usage-report`, daily just after the quota reset |
-| `17 7 * * *` | `tofu` plan with `drift_check=true` (the nightly drift check) |
+| `17 7 * * *` | `tofu` plan with `drift_check=true` (the nightly drift check; also compares the block list) |
 | `53 5 * * *` | `sync-spamhaus` (does nothing until `SPAMHAUS_ENABLED` = `true`) |
 
 - Code: `worker/scheduler.js`. Worker, cron triggers and settings: `terraform/scheduler.tf`,
   deployed by the normal plan and apply. Keep the cron list in both files in sync.
 - The Worker has no public URL: its workers.dev address and preview URLs are off.
-- It costs about 27 Worker runs a day against the 100k free quota. The free plan allows
+- It costs about 11 Worker runs a day against the 100k free quota. The free plan allows
   5 cron triggers per account; this uses 4.
 - Each run is logged in Workers & Pages → cloudflare-waf-gitops-scheduler → **Logs**. A failed
   dispatch (bad token, GitHub down) shows up there as an error.
