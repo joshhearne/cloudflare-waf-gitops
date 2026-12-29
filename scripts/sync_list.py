@@ -18,7 +18,10 @@ list). Run scripts/validate_ips.py first; this script assumes valid files.
 
 Safety: --apply refuses when the files hold fewer than half the live items
 (a broken or truncated file would otherwise empty the list), unless
-ALLOW_LARGE_REMOVAL=true. If the list doesn't exist yet, --apply creates it.
+ALLOW_LARGE_REMOVAL=true. It also refuses when a block file has uncommitted
+changes, such as the detector's review entries waiting on their PR, so only
+what is committed reaches Cloudflare (ALLOW_UNCOMMITTED=true to override).
+If the list doesn't exist yet, --apply creates it.
 
 Env: CLOUDFLARE_API_TOKEN (Account > Account Rule Lists: Edit),
      CLOUDFLARE_ACCOUNT_ID, optional BLOCKED_LIST_NAME (default blocked_ip_addresses).
@@ -29,6 +32,7 @@ import argparse
 import ipaddress
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
@@ -78,6 +82,16 @@ def key(ip: str) -> str:
     if net.version == 4 and net.prefixlen == 32:
         return str(net.network_address)
     return str(net)
+
+
+def uncommitted() -> list[str]:
+    """Block files that differ from the last commit (empty outside a git checkout)."""
+    try:
+        out = subprocess.run(["git", "status", "--porcelain", "--", *FILES], cwd=ROOT,
+                             capture_output=True, text=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    return [line[3:] for line in out.splitlines() if line.strip()]
 
 
 def wanted() -> dict[str, str]:
@@ -155,6 +169,11 @@ def main() -> int:
             sys.exit(f"Set {var}.")
     account = os.environ["CLOUDFLARE_ACCOUNT_ID"]
 
+    if args.apply and os.environ.get("ALLOW_UNCOMMITTED") != "true":
+        dirty = uncommitted()
+        if dirty:
+            sys.exit(f"Refusing to apply: uncommitted changes in {', '.join(dirty)}. Only committed "
+                     "entries may reach Cloudflare. Commit them, or set ALLOW_UNCOMMITTED=true.")
     want = wanted()
     lst = find_list(account)
     have = live(account, lst["id"]) if lst else {}

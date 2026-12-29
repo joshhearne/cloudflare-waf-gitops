@@ -104,8 +104,14 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        # blocked-ips.yaml may hold this run's review entries, uncommitted until
+        # you merge their PR. Set them aside so only main's files are pushed,
+        # then put them back for the review PR step.
         run: |
           cat "$RUNNER_TEMP/auto-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          cp blocked-ips.yaml "$RUNNER_TEMP/review-blocked-ips.yaml"
+          trap 'cp "$RUNNER_TEMP/review-blocked-ips.yaml" blocked-ips.yaml' EXIT
+          git checkout -- blocked-ips.yaml
           python3 scripts/sync_list.py --apply --summary "$GITHUB_STEP_SUMMARY"
 
       # No domain names in the reports. Skipped if ABUSEIPDB_API_KEY isn't
